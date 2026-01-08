@@ -6,6 +6,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	. "example.com/kvstore/kvstore"
 )
@@ -301,5 +302,110 @@ func TestStore_ConcurrentDeleteAndSet_EndsInConsistentState(t *testing.T) {
 		if _, ok := v.(int); !ok {
 			t.Fatalf("expected int value for key=%q, got %#v", key, v)
 		}
+	}
+}
+
+func TestStore_SetWithTTL_GetBeforeExpiry_ReturnsValue(t *testing.T) {
+	s := NewStore()
+
+	s.SetWithTTL("a", 123, 100*time.Millisecond)
+
+	v, ok := s.Get("a")
+	if !ok {
+		t.Fatalf("expected ok=true before expiry")
+	}
+	if v != 123 {
+		t.Fatalf("expected value=123, got %#v", v)
+	}
+}
+
+func TestStore_SetWithTTL_GetAfterExpiry_ReturnsMissing(t *testing.T) {
+	s := NewStore()
+
+	s.SetWithTTL("a", 123, 20*time.Millisecond)
+
+	// Cross the expiry boundary.
+	time.Sleep(35 * time.Millisecond)
+
+	v, ok := s.Get("a")
+	if ok {
+		t.Fatalf("expected ok=false after expiry, got ok=true with value=%#v", v)
+	}
+	if v != nil {
+		t.Fatalf("expected value=nil after expiry, got %#v", v)
+	}
+}
+
+func TestStore_SetWithTTL_ExpiredEntryIsNotVisibleAndIsRemoved(t *testing.T) {
+	s := NewStore()
+
+	s.SetWithTTL("a", "value", 10*time.Millisecond)
+
+	time.Sleep(25 * time.Millisecond)
+
+	// First get should miss (lazy expiry).
+	_, ok := s.Get("a")
+	if ok {
+		t.Fatalf("expected ok=false after expiry")
+	}
+
+	// Delete should now behave as if key doesn't exist if lazy expiry removed it.
+	// This forces you to either delete on Get when expired, or delete during Delete if expired.
+	if deleted := s.Delete("a"); deleted {
+		t.Fatalf("expected Delete to return false after key expired and was lazily removed")
+	}
+}
+
+func TestStore_SetWithTTL_TTLZeroOrNegative_TreatedAsImmediatelyExpired(t *testing.T) {
+	s := NewStore()
+
+	s.SetWithTTL("zero", "v", 0)
+	s.SetWithTTL("neg", "v", -1*time.Second)
+
+	if v, ok := s.Get("zero"); ok || v != nil {
+		t.Fatalf("expected zero-ttl key to be immediately expired; got ok=%v value=%#v", ok, v)
+	}
+
+	if v, ok := s.Get("neg"); ok || v != nil {
+		t.Fatalf("expected negative-ttl key to be immediately expired; got ok=%v value=%#v", ok, v)
+	}
+}
+
+func TestStore_SetWithTTL_OverwriteExistingKey_RemovesOldExpiry(t *testing.T) {
+	s := NewStore()
+
+	// Set with a short TTL.
+	s.SetWithTTL("a", "short", 15*time.Millisecond)
+
+	// Overwrite without TTL using Set (should remove expiry and persist).
+	s.Set("a", "persist")
+
+	time.Sleep(30 * time.Millisecond)
+
+	v, ok := s.Get("a")
+	if !ok {
+		t.Fatalf("expected ok=true after overwrite with non-TTL Set")
+	}
+	if v != "persist" {
+		t.Fatalf("expected value=%q, got %#v", "persist", v)
+	}
+}
+
+func TestStore_SetWithTTL_OverwriteWithNewTTL_UsesNewExpiry(t *testing.T) {
+	s := NewStore()
+
+	// First TTL is long-ish.
+	s.SetWithTTL("a", "v1", 200*time.Millisecond)
+	// Overwrite with a very short TTL.
+	s.SetWithTTL("a", "v2", 15*time.Millisecond)
+
+	time.Sleep(30 * time.Millisecond)
+
+	v, ok := s.Get("a")
+	if ok {
+		t.Fatalf("expected ok=false after overwrite with short TTL, got ok=true value=%#v", v)
+	}
+	if v != nil {
+		t.Fatalf("expected value=nil after expiry, got %#v", v)
 	}
 }
