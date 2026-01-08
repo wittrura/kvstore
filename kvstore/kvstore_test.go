@@ -1,6 +1,10 @@
 package kvstore_test
 
 import (
+	"fmt"
+	"runtime"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	. "example.com/kvstore/kvstore"
@@ -105,5 +109,197 @@ func TestStore_CanStoreDifferentValueTypes(t *testing.T) {
 				t.Fatalf("expected value=%#v, got %#v", tc.value, got)
 			}
 		})
+	}
+}
+
+// NOTE: These tests are meant to be run with the race detector enabled:
+//   go test -race ./...
+//
+// Without proper synchronization in the Store implementation, these tests may
+// appear to pass sometimes, but -race should reliably flag issues.
+
+func TestStore_ConcurrentAccess_NoPanics(t *testing.T) {
+	s := NewStore()
+
+	workers := runtime.GOMAXPROCS(0) * 4
+	iterations := 2_000
+
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(workers)
+
+	for w := range workers {
+		go func() {
+			defer wg.Done()
+			<-start
+
+			for i := range iterations {
+				// Deterministic key selection but overlapping across workers.
+				key := fmt.Sprintf("k-%d", (w+i)%32)
+
+				switch (w + i) % 3 {
+				case 0:
+					s.Set(key, i)
+				case 1:
+					_, _ = s.Get(key)
+				case 2:
+					_ = s.Delete(key)
+				}
+			}
+		}()
+	}
+
+	close(start)
+	wg.Wait()
+}
+
+func TestStore_ConcurrentSetGet_UniqueKeys_AlwaysReadable(t *testing.T) {
+	s := NewStore()
+
+	workers := runtime.GOMAXPROCS(0) * 4
+	start := make(chan struct{})
+	errCh := make(chan error, workers)
+
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for w := range workers {
+		go func() {
+			defer wg.Done()
+			<-start
+
+			key := fmt.Sprintf("worker-%d", w)
+			want := w * 1000
+
+			s.Set(key, want)
+
+			// Read your own key repeatedly; this should always succeed.
+			for range 500 {
+				got, ok := s.Get(key)
+				if !ok {
+					errCh <- fmt.Errorf("expected ok=true for key=%q", key)
+					return
+				}
+				if got != want {
+					errCh <- fmt.Errorf("expected value=%v for key=%q, got %#v", want, key, got)
+					return
+				}
+			}
+		}()
+	}
+
+	close(start)
+	wg.Wait()
+	close(errCh)
+
+	// Fail the test in the main goroutine if any worker reported an error.
+	for err := range errCh {
+		if err != nil {
+			t.Fatalf("worker failure: %v", err)
+		}
+	}
+}
+
+func TestStore_ConcurrentReadersWithWriter_SaneValues(t *testing.T) {
+	s := NewStore()
+	const key = "hot"
+
+	// Seed the key so readers can expect ok=true once started.
+	s.Set(key, 0)
+
+	var stop int32
+	var writerWG sync.WaitGroup
+	var readerWG sync.WaitGroup
+
+	// Writer updates value in a tight loop.
+	writerWG.Go(func() {
+		for i := 1; atomic.LoadInt32(&stop) == 0; i++ {
+			s.Set(key, i)
+		}
+	})
+
+	// Readers continuously read and assert the value is a valid int.
+	readers := runtime.GOMAXPROCS(0) * 4
+	readerWG.Add(readers)
+	start := make(chan struct{})
+	errCh := make(chan error, readers)
+
+	for range readers {
+		go func() {
+			defer readerWG.Done()
+			<-start
+
+			for atomic.LoadInt32(&stop) == 0 {
+				v, ok := s.Get(key)
+				if !ok {
+					errCh <- fmt.Errorf("expected ok=true for key=%q while writer is active", key)
+					return
+				}
+				// If the store isn't properly synchronized, you can observe
+				// invalid interface values / type assertion failures (or race detector hits).
+				if _, ok := v.(int); !ok {
+					errCh <- fmt.Errorf("expected int value for key=%q, got %#v", key, v)
+					return
+				}
+			}
+		}()
+	}
+
+	close(start)
+
+	// Let the goroutines contend for a bit (without sleeping).
+	// We just do some work on the main goroutine to burn CPU cycles deterministically.
+	for i := range 200_000 {
+		_ = i * 3
+	}
+
+	atomic.StoreInt32(&stop, 1)
+	readerWG.Wait()
+	writerWG.Wait()
+
+	close(errCh)
+
+	// Fail the test in the main goroutine if any reader reported an error.
+	for err := range errCh {
+		if err != nil {
+			t.Fatalf("reader failure: %v", err)
+		}
+	}
+}
+
+func TestStore_ConcurrentDeleteAndSet_EndsInConsistentState(t *testing.T) {
+	s := NewStore()
+	const key = "flip"
+
+	// Two goroutines: one repeatedly sets, one repeatedly deletes.
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(2)
+
+	go func() {
+		defer wg.Done()
+		<-start
+		for i := range 50_000 {
+			s.Set(key, i)
+		}
+	}()
+
+	go func() {
+		defer wg.Done()
+		<-start
+		for range 50_000 {
+			_ = s.Delete(key)
+		}
+	}()
+
+	close(start)
+	wg.Wait()
+
+	// Final state is nondeterministic (could exist or not), but it must be
+	// internally consistent: Get must not panic and if ok==true, value should be an int.
+	v, ok := s.Get(key)
+	if ok {
+		if _, ok := v.(int); !ok {
+			t.Fatalf("expected int value for key=%q, got %#v", key, v)
+		}
 	}
 }
