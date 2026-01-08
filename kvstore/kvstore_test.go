@@ -409,3 +409,68 @@ func TestStore_SetWithTTL_OverwriteWithNewTTL_UsesNewExpiry(t *testing.T) {
 		t.Fatalf("expected value=nil after expiry, got %#v", v)
 	}
 }
+
+func TestStore_BackgroundCleanup_RemovesExpiredKeysWithoutGet(t *testing.T) {
+	s := NewStore(WithCleanupInterval(5 * time.Millisecond))
+	defer s.Close()
+
+	s.SetWithTTL("a", "v", 10*time.Millisecond)
+	s.SetWithTTL("b", "v", 10*time.Millisecond)
+
+	// Prove keys are present initially (without calling Get()).
+	if got := s.Len(); got != 2 {
+		t.Fatalf("expected Len()=2 after inserts, got %d", got)
+	}
+
+	// We do NOT call Get() here (Get is allowed to lazily delete).
+	// We want to prove the background sweeper removes expired keys.
+	deadline := time.NewTimer(250 * time.Millisecond)
+	defer deadline.Stop()
+
+	ticker := time.NewTicker(5 * time.Millisecond)
+	defer ticker.Stop()
+
+	for {
+		if s.Len() == 0 {
+			return
+		}
+
+		select {
+		case <-ticker.C:
+			// poll again
+		case <-deadline.C:
+			t.Fatalf("expected background cleanup to remove expired keys; Len()=%d", s.Len())
+		}
+	}
+}
+
+func TestStore_Close_StopsBackgroundCleanup_ButStoreStillUsable(t *testing.T) {
+	s := NewStore(WithCleanupInterval(5 * time.Millisecond))
+
+	// Stop sweeper immediately.
+	s.Close()
+
+	// Store should still work after Close (Close only stops the background goroutine).
+	s.SetWithTTL("a", "v", 10*time.Millisecond)
+
+	if got := s.Len(); got != 1 {
+		t.Fatalf("expected Len()=1 after insert, got %d", got)
+	}
+
+	// Wait long enough that cleanup would have run if it was still active.
+	time.Sleep(50 * time.Millisecond)
+
+	// Don't call Get() (it can lazily delete). We only observe via Len().
+	if got := s.Len(); got != 1 {
+		t.Fatalf("expected no background cleanup after Close; want Len()=1, got %d", got)
+	}
+}
+
+func TestStore_Close_IsIdempotent(t *testing.T) {
+	s := NewStore(WithCleanupInterval(5 * time.Millisecond))
+
+	// Should be safe to call multiple times (no panic / deadlock).
+	s.Close()
+	s.Close()
+	s.Close()
+}
