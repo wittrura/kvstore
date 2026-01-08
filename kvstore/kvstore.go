@@ -89,8 +89,12 @@ func (s *Store) Delete(k string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if _, ok := s.data[k]; ok {
+	if e, ok := s.data[k]; ok {
 		delete(s.data, k)
+
+		if e.isExpired(time.Now()) {
+			return false
+		}
 		return true
 	}
 

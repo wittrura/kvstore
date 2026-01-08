@@ -474,3 +474,141 @@ func TestStore_Close_IsIdempotent(t *testing.T) {
 	s.Close()
 	s.Close()
 }
+
+func TestStore_Delete_ExpiredKey_ReturnsFalseAndRemoves(t *testing.T) {
+	s := NewStore()
+
+	s.SetWithTTL("k", "v", 10*time.Millisecond)
+	time.Sleep(25 * time.Millisecond)
+
+	// Delete should treat expired as non-existent, but should also ensure it is removed.
+	if deleted := s.Delete("k"); deleted {
+		t.Fatalf("expected Delete to return false for expired key")
+	}
+
+	// Subsequent Get should miss.
+	v, ok := s.Get("k")
+	if ok || v != nil {
+		t.Fatalf("expected missing after deleting expired key; got ok=%v value=%#v", ok, v)
+	}
+
+	// And Len should be 0 since we forced removal via Delete path.
+	if got := s.Len(); got != 0 {
+		t.Fatalf("expected Len()=0 after deleting expired key, got %d", got)
+	}
+}
+
+func TestStore_SetWithTTL_TTLZero_DoesNotIncreaseLenAndIsNotVisible(t *testing.T) {
+	s := NewStore()
+
+	s.SetWithTTL("k", "v", 0)
+
+	// It should not be visible.
+	v, ok := s.Get("k")
+	if ok || v != nil {
+		t.Fatalf("expected key with ttl=0 to be immediately expired; got ok=%v value=%#v", ok, v)
+	}
+
+	// And it should not hang around (we want to avoid junk accumulation for clearly-invalid TTL).
+	// This test forces you to either:
+	//  - not insert at all for ttl<=0, OR
+	//  - insert but eagerly delete in SetWithTTL.
+	if got := s.Len(); got != 0 {
+		t.Fatalf("expected Len()=0 after SetWithTTL ttl=0, got %d", got)
+	}
+}
+
+func TestStore_SetWithTTL_TTLNegative_DoesNotIncreaseLenAndIsNotVisible(t *testing.T) {
+	s := NewStore()
+
+	s.SetWithTTL("k", "v", -1*time.Second)
+
+	v, ok := s.Get("k")
+	if ok || v != nil {
+		t.Fatalf("expected key with negative ttl to be immediately expired; got ok=%v value=%#v", ok, v)
+	}
+
+	if got := s.Len(); got != 0 {
+		t.Fatalf("expected Len()=0 after SetWithTTL negative ttl, got %d", got)
+	}
+}
+
+func TestStore_Set_OverwritesTTL_EntryBecomesPersistent(t *testing.T) {
+	s := NewStore()
+
+	s.SetWithTTL("k", "ttl", 15*time.Millisecond)
+	s.Set("k", "persist")
+
+	time.Sleep(30 * time.Millisecond)
+
+	v, ok := s.Get("k")
+	if !ok {
+		t.Fatalf("expected ok=true after overwriting TTL key with Set")
+	}
+	if v != "persist" {
+		t.Fatalf("expected value=%q, got %#v", "persist", v)
+	}
+}
+
+func TestStore_SetWithTTL_OverwritesPersistent_EntryExpires(t *testing.T) {
+	s := NewStore()
+
+	s.Set("k", "persist")
+	s.SetWithTTL("k", "ttl", 10*time.Millisecond)
+
+	time.Sleep(25 * time.Millisecond)
+
+	v, ok := s.Get("k")
+	if ok || v != nil {
+		t.Fatalf("expected overwritten key to expire; got ok=%v value=%#v", ok, v)
+	}
+}
+
+func TestStore_Len_DoesNotAutoDecreaseWithoutTouchOrSweep(t *testing.T) {
+	// This test locks in a useful semantic:
+	// Len() reports how many entries are currently stored in the map.
+	// Expired entries may remain until touched (Get/Delete) or swept (background cleanup).
+	s := NewStore()
+	s.SetWithTTL("k", "v", 10*time.Millisecond)
+
+	if got := s.Len(); got != 1 {
+		t.Fatalf("expected Len()=1 after SetWithTTL, got %d", got)
+	}
+
+	time.Sleep(25 * time.Millisecond)
+
+	// Without calling Get/Delete, Len may still be 1 (lazy deletion).
+	// This is allowed/expected in this model.
+	if got := s.Len(); got != 1 {
+		t.Fatalf("expected Len() to remain 1 without touch/sweep; got %d", got)
+	}
+
+	// Touch it via Delete to force cleanup.
+	_ = s.Delete("k")
+	if got := s.Len(); got != 0 {
+		t.Fatalf("expected Len()=0 after Delete touch, got %d", got)
+	}
+}
+
+func TestStore_Len_DecreasesAfterBackgroundSweep(t *testing.T) {
+	s := NewStore(WithCleanupInterval(5 * time.Millisecond))
+	defer s.Close()
+
+	s.SetWithTTL("a", "v", 10*time.Millisecond)
+	s.SetWithTTL("b", "v", 10*time.Millisecond)
+
+	if got := s.Len(); got != 2 {
+		t.Fatalf("expected Len()=2 after inserts, got %d", got)
+	}
+
+	// Wait until sweep deletes them.
+	deadline := time.Now().Add(250 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		if s.Len() == 0 {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	t.Fatalf("expected Len()=0 after background sweep; got %d", s.Len())
+}
